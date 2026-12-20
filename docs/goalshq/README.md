@@ -130,8 +130,17 @@ The chain is `task → project → goal`. Strategy is **not** in it.
 
 **Health** compares progress to elapsed time between `start_date`/`created_at`
 and `target_date`: `on_track` (within 10 pts of expected), `at_risk` (within 25),
-`off_track` (beyond), `no_data` (no target date / no linked work). Thresholds live
-in `backend/modules/goalshq/operations/constants.js`.
+`off_track` (beyond), `no_data` (no target date / no linked work). Three rules
+keep it honest:
+
+- Once more than 5% of the window has passed, `on_track` also needs at least half
+  of the expected progress, so a flat 10 pts can't hide a stalled goal.
+- An overdue open task or unachieved milestone rules out `on_track` (habits are
+  ignored).
+- Anything unfinished after its target date is `off_track`.
+
+The last two don't apply to achieved/dropped goals or done/cancelled projects.
+Thresholds live in `backend/modules/goalshq/operations/constants.js`.
 
 Rollups are cached (`cached_execution_*` / `cached_outcome_*` on goal/project
 settings, `cached_percent`/`cached_health` on the strategy row) and refreshed by

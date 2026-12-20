@@ -83,6 +83,109 @@ describe('GoalsHQ routes (Strategy = grouping, execution/outcome split)', () => 
         expect(res.body.user.features.goalshq_enabled).toBe(true);
     });
 
+    /* --------------------------------------------------------------- health */
+
+    describe('health honesty', () => {
+        const daysFromNow = (n) =>
+            new Date(Date.now() + n * 24 * 60 * 60 * 1000);
+        const dateFromNow = (n) => daysFromNow(n).toISOString().slice(0, 10);
+
+        async function healthOf(goalId) {
+            await rollup.recomputeGoal(goalId);
+            return GoalshqGoalSettings.findOne({ where: { goal_id: goalId } });
+        }
+
+        // Window `elapsed` days in, `left` days to go, 1 of `total` tasks done.
+        async function setup({ elapsed, left, total, done }) {
+            const goal = await makeGoal({ target_date: dateFromNow(left) });
+            await GoalshqGoalSettings.create({
+                goal_id: goal.id,
+                user_id: user.id,
+                start_date: dateFromNow(-elapsed),
+            });
+            const project = await makeProject('p', goal.id);
+            await makeTasks(project.id, total, done);
+            return { goal, project };
+        }
+
+        it('barely started goal past the grace is not on_track', async () => {
+            const { goal } = await setup({
+                elapsed: 20,
+                left: 140,
+                total: 250,
+                done: 1,
+            });
+            const settings = await healthOf(goal.id);
+            expect(settings.cached_execution_percent).toBe(0.4);
+            expect(settings.cached_execution_health).toBe('at_risk');
+        });
+
+        it('an overdue task keeps goal and project off on_track', async () => {
+            const { goal, project } = await setup({
+                elapsed: 50,
+                left: 50,
+                total: 2,
+                done: 1,
+            });
+            expect((await healthOf(goal.id)).cached_execution_health).toBe(
+                'on_track'
+            );
+
+            await Task.update(
+                { due_date: daysFromNow(-3) },
+                {
+                    where: {
+                        project_id: project.id,
+                        status: Task.STATUS.NOT_STARTED,
+                    },
+                }
+            );
+            expect((await healthOf(goal.id)).cached_execution_health).toBe(
+                'at_risk'
+            );
+            const ps = await GoalshqProjectSettings.findOne({
+                where: { project_id: project.id },
+            });
+            // No project due date, but the overdue task is still a signal.
+            expect(ps.cached_execution_health).toBe('at_risk');
+        });
+
+        it('an overdue direct task or milestone counts for the goal', async () => {
+            const { goal } = await setup({
+                elapsed: 50,
+                left: 50,
+                total: 2,
+                done: 1,
+            });
+            const milestone = await GoalshqMilestone.create({
+                parent_type: 'goal',
+                parent_id: goal.id,
+                user_id: user.id,
+                title: 'first sale',
+                target_date: dateFromNow(-3),
+            });
+            expect((await healthOf(goal.id)).cached_execution_health).toBe(
+                'at_risk'
+            );
+
+            await milestone.update({ status: 'achieved' });
+            expect((await healthOf(goal.id)).cached_execution_health).toBe(
+                'on_track'
+            );
+
+            await Task.create({
+                user_id: user.id,
+                name: 'direct',
+                goal_id: goal.id,
+                status: Task.STATUS.NOT_STARTED,
+                due_date: daysFromNow(-3),
+            });
+            expect((await healthOf(goal.id)).cached_execution_health).toBe(
+                'at_risk'
+            );
+        });
+    });
+
     /* --------------------------------------------------------- execution % */
 
     describe('execution rollup (task -> project -> goal)', () => {
