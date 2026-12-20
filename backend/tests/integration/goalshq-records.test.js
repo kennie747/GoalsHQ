@@ -373,7 +373,7 @@ describe('GoalsHQ Part 2 — records, KR trees, milestone triggers, report', () 
         await agent.post(`/api/goalshq/goal/${goal.uid}/records`).send({
             title: 'Paper draft',
             category: 'Research',
-            record_date: '2026-09-06',
+            record_date: new Date().toISOString().slice(0, 10),
             counts_toward_kr_uid: kr.body.key_result.uid,
         });
         // narrative=false forces the templated static summary.
