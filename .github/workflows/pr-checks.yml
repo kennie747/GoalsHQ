@@ -47,7 +47,7 @@ jobs:
   e2e:
     # GoalsHQ Playwright spec only (see scripts/e2e-goalshq.sh for why it is
     # scoped). The full suite is not run by this repo's CI.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -61,7 +61,7 @@ jobs:
   data-exchange-e2e:
     # Data Exchange Playwright spec only (see scripts/e2e-data-exchange.sh),
     # same scoping rationale as the `e2e` (GoalsHQ) job above.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
