@@ -9,6 +9,10 @@
 // band; `off_track` beyond it.
 const HEALTH_ON_TRACK_SLACK = 10;
 const HEALTH_AT_RISK_SLACK = 25;
+// Share (%) of the window that may pass with nothing to show before it stops
+// reading `on_track`. After that the on-track slack shrinks to at most half of
+// the expected progress, so a flat 10 points can't hide a stalled goal.
+const HEALTH_START_GRACE = 5;
 
 const PARENT_TYPES = ['goal', 'strategy', 'project'];
 const KEY_RESULT_PARENT_TYPES = ['goal', 'strategy', 'project', 'task'];
@@ -31,6 +35,7 @@ const HEALTH_VALUES = ['on_track', 'at_risk', 'off_track', 'no_data'];
 module.exports = {
     HEALTH_ON_TRACK_SLACK,
     HEALTH_AT_RISK_SLACK,
+    HEALTH_START_GRACE,
     PARENT_TYPES,
     KEY_RESULT_PARENT_TYPES,
     MILESTONE_PARENT_TYPES,

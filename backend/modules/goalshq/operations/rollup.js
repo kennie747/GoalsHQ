@@ -41,6 +41,7 @@ const {
 const logService = require('../../../services/logService');
 const {
     getCurrentDateInTimezone,
+    getDayBoundsInUTC,
     getSafeTimezone,
 } = require('../../../utils/timezone-utils');
 const { DONE_STATUSES, EXCLUDED_STATUSES } = require('./task-status');
@@ -222,6 +223,51 @@ function evaluateMilestoneTriggers(
     return achieved;
 }
 
+// Finished or abandoned parents aren't penalised for leftover overdue work.
+const CLOSED_GOAL_STATUSES = ['achieved', 'dropped'];
+const CLOSED_PROJECT_STATUSES = ['done', 'cancelled'];
+
+/**
+ * Open tasks due before today (user's timezone), in one query.
+ * @returns {{ projectIds: Set<number>, direct: boolean }} projects holding an
+ *   overdue task, and whether the goal has an overdue project-less one.
+ */
+async function loadOverdue(projectIds, goalId, today, user) {
+    const scope = [{ project_id: { [Op.in]: projectIds } }];
+    if (goalId != null) scope.push({ goal_id: goalId, project_id: null });
+    const { start } = getDayBoundsInUTC(
+        today,
+        getSafeTimezone(user && user.timezone)
+    );
+    const rows = await Task.findAll({
+        where: {
+            [Op.or]: scope,
+            due_date: { [Op.lt]: start },
+            status: { [Op.notIn]: [...DONE_STATUSES, ...EXCLUDED_STATUSES] },
+            habit_mode: false,
+        },
+        attributes: ['project_id'],
+        group: ['project_id'],
+        raw: true,
+    });
+    return {
+        projectIds: new Set(
+            rows.map((r) => r.project_id).filter((id) => id != null)
+        ),
+        direct: rows.some((r) => r.project_id == null),
+    };
+}
+
+/** math.health() options for a project row. */
+function projectHealthOpts(row, overdueProjectIds, milestones, today) {
+    return {
+        closed: CLOSED_PROJECT_STATUSES.includes(row?.status),
+        overdue:
+            overdueProjectIds.has(row?.id) ||
+            math.hasOverdueMilestone(milestones, today),
+    };
+}
+
 /** Rank healths so we can take the "worst" of a set. */
 const HEALTH_RANK = { off_track: 3, at_risk: 2, on_track: 1, no_data: 0 };
 function worstHealth(healths) {
@@ -359,6 +405,7 @@ function computeProjects({
     settingsByProject,
     krByProject,
     msByProject,
+    overdueProjectIds = new Set(),
     today,
 }) {
     const out = new Map();
@@ -370,11 +417,18 @@ function computeProjects({
                 ? math.clamp(settings.manual_percent)
                 : math.taskBucketPercent(bucket);
         const row = projectRowById.get(pid);
+        const healthOpts = projectHealthOpts(
+            row,
+            overdueProjectIds,
+            msByProject.get(pid),
+            today
+        );
         const executionHealth = math.health(
             execution,
             row ? row.created_at : null,
             row ? row.due_date_at : null,
-            today
+            today,
+            healthOpts
         );
 
         let outcome = null;
@@ -388,7 +442,8 @@ function computeProjects({
                 outcome,
                 row ? row.created_at : null,
                 row ? row.due_date_at : null,
-                today
+                today,
+                healthOpts
             );
         }
 
@@ -460,7 +515,7 @@ async function recomputeGoal(goalId, opts = {}) {
         // irrelevant to the goal number now).
         const goalProjects = await Project.findAll({
             where: { goal_id: goalId, user_id: userId },
-            attributes: ['id', 'due_date_at', 'created_at'],
+            attributes: ['id', 'due_date_at', 'created_at', 'status'],
         });
         const goalProjectIds = goalProjects.map((p) => p.id);
 
@@ -486,7 +541,7 @@ async function recomputeGoal(goalId, opts = {}) {
         ] = await Promise.all([
             Project.findAll({
                 where: { id: { [Op.in]: allProjectIds } },
-                attributes: ['id', 'due_date_at', 'created_at'],
+                attributes: ['id', 'due_date_at', 'created_at', 'status'],
             }),
             GoalshqProjectSettings.findAll({
                 where: { project_id: { [Op.in]: allProjectIds } },
@@ -653,7 +708,14 @@ async function recomputeGoal(goalId, opts = {}) {
             }
         }
 
+        const overdueTasks = await loadOverdue(
+            allProjectIds,
+            goalId,
+            today,
+            user
+        );
         const projectResults = computeProjects({
+            overdueProjectIds: overdueTasks.projectIds,
             projectIds: allProjectIds,
             projectRowById,
             byProject,
@@ -683,11 +745,31 @@ async function recomputeGoal(goalId, opts = {}) {
             settings.manual_percent != null
                 ? math.clamp(settings.manual_percent)
                 : math.weightedAverage(items);
+        // Overdue work anywhere under the goal counts against it.
+        const goalHealthOpts = {
+            closed: CLOSED_GOAL_STATUSES.includes(goal.status),
+            overdue:
+                overdueTasks.direct ||
+                goalProjectIds.some((pid) =>
+                    overdueTasks.projectIds.has(pid)
+                ) ||
+                math.hasOverdueMilestone(
+                    [
+                        ...goalMilestones,
+                        ...strategyMs,
+                        ...goalProjectIds.flatMap(
+                            (pid) => msByProject.get(pid) || []
+                        ),
+                    ],
+                    today
+                ),
+        };
         const goalExecutionHealth = math.health(
             goalExecution,
             goalStart,
             goal.target_date,
-            today
+            today,
+            goalHealthOpts
         );
 
         // --- goal outcome % ------------------------------------------------
@@ -699,7 +781,8 @@ async function recomputeGoal(goalId, opts = {}) {
                 goalOutcome,
                 goalStart,
                 goal.target_date,
-                today
+                today,
+                goalHealthOpts
             );
         }
 
@@ -713,7 +796,15 @@ async function recomputeGoal(goalId, opts = {}) {
             return {
                 strategy,
                 percent: math.mean(execs),
-                health: worstHealth(healths),
+                health: worstHealth([
+                    ...healths,
+                    math.hasOverdueMilestone(
+                        msByStrategy.get(strategy.id),
+                        today
+                    )
+                        ? 'at_risk'
+                        : null,
+                ]),
             };
         });
 
@@ -926,9 +1017,14 @@ async function recomputeStrategy(strategyId, opts = {}) {
         const { byProject } = await loadTaskRows(projectIds, null);
         const projectRows = await Project.findAll({
             where: { id: { [Op.in]: projectIds } },
-            attributes: ['id', 'due_date_at', 'created_at'],
+            attributes: ['id', 'due_date_at', 'created_at', 'status'],
         });
         const projectRowById = new Map(projectRows.map((p) => [p.id, p]));
+        const [overdueTasks, msByProject, msByStrategy] = await Promise.all([
+            loadOverdue(projectIds, null, today, user),
+            milestonesFor('project', projectIds),
+            milestonesFor('strategy', [strategyId]),
+        ]);
 
         const execs = [];
         const healths = [];
@@ -944,7 +1040,13 @@ async function recomputeStrategy(strategyId, opts = {}) {
                     pct,
                     row ? row.created_at : null,
                     row ? row.due_date_at : null,
-                    today
+                    today,
+                    projectHealthOpts(
+                        row,
+                        overdueTasks.projectIds,
+                        msByProject.get(pid),
+                        today
+                    )
                 )
             );
             doneCount += countDoneRows(byProject.get(pid));
@@ -958,6 +1060,9 @@ async function recomputeStrategy(strategyId, opts = {}) {
         }
 
         const percent = math.mean(execs);
+        if (math.hasOverdueMilestone(msByStrategy.get(strategyId), today)) {
+            healths.push('at_risk');
+        }
         const health = worstHealth(healths);
 
         await sequelize.transaction(async (transaction) => {
@@ -1051,11 +1156,19 @@ async function recomputeProject(projectId, opts = {}) {
             settings.manual_percent != null
                 ? math.clamp(settings.manual_percent)
                 : math.taskBucketPercent(bucket);
+        const overdueTasks = await loadOverdue([projectId], null, today, user);
+        const healthOpts = projectHealthOpts(
+            project,
+            overdueTasks.projectIds,
+            milestones,
+            today
+        );
         const executionHealth = math.health(
             execution,
             project.created_at,
             project.due_date_at,
-            today
+            today,
+            healthOpts
         );
         let outcome = null;
         let outcomeHealth = 'no_data';
@@ -1065,7 +1178,8 @@ async function recomputeProject(projectId, opts = {}) {
                 outcome,
                 project.created_at,
                 project.due_date_at,
-                today
+                today,
+                healthOpts
             );
         }
 

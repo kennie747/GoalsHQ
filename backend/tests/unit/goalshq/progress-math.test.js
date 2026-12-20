@@ -210,4 +210,90 @@ describe('goalshq/progress-math', () => {
             expect(math.health(null, start, target, mid)).toBe('no_data');
         });
     });
+
+    describe('health honesty', () => {
+        // 100-day window, so days elapsed == expected %.
+        const start = '2026-01-01';
+        const target = '2026-04-11';
+        const day = (n) =>
+            new Date(Date.UTC(2026, 0, 1 + n)).toISOString().slice(0, 10);
+
+        it('allows 0% only inside the start grace', () => {
+            expect(math.health(0, start, target, day(0))).toBe('on_track');
+            expect(math.health(0, start, target, day(5))).toBe('on_track');
+            expect(math.health(0, start, target, day(6))).toBe('at_risk');
+            expect(math.health(0, start, target, day(30))).toBe('off_track');
+        });
+
+        it('almost no progress is not on_track', () => {
+            expect(math.health(0.4, start, target, day(10))).toBe('at_risk');
+        });
+
+        it('needs at least half the expected progress early on', () => {
+            expect(math.health(6, start, target, day(12))).toBe('on_track');
+            expect(math.health(5, start, target, day(12))).toBe('at_risk');
+        });
+
+        it('is on_track before the start date', () => {
+            expect(math.health(0, '2026-02-01', target, day(0))).toBe(
+                'on_track'
+            );
+        });
+
+        it('unfinished after the target date is off_track', () => {
+            expect(math.health(95, start, target, target)).toBe('on_track');
+            expect(math.health(95, start, target, '2026-04-12')).toBe(
+                'off_track'
+            );
+            expect(math.health(100, start, target, '2026-04-12')).toBe(
+                'on_track'
+            );
+        });
+
+        it('overdue work rules out on_track', () => {
+            const opts = { overdue: true };
+            expect(math.health(90, start, target, day(50), opts)).toBe(
+                'at_risk'
+            );
+            expect(math.health(0, start, target, day(50), opts)).toBe(
+                'off_track'
+            );
+            expect(math.health(null, start, null, day(50), opts)).toBe(
+                'at_risk'
+            );
+        });
+
+        it('closed work skips the overdue rules', () => {
+            const opts = { overdue: true, closed: true };
+            expect(math.health(95, start, target, '2026-04-12', opts)).toBe(
+                'on_track'
+            );
+        });
+    });
+
+    describe('hasOverdueMilestone', () => {
+        const today = '2026-03-01';
+        it('counts unachieved milestones dated before today', () => {
+            for (const status of ['pending', 'missed']) {
+                expect(
+                    math.hasOverdueMilestone(
+                        [{ status, target_date: '2026-02-28' }],
+                        today
+                    )
+                ).toBe(true);
+            }
+        });
+        it('ignores achieved, undated and not-yet-due ones', () => {
+            expect(
+                math.hasOverdueMilestone(
+                    [
+                        { status: 'achieved', target_date: '2026-01-01' },
+                        { status: 'pending', target_date: null },
+                        { status: 'pending', target_date: today },
+                    ],
+                    today
+                )
+            ).toBe(false);
+        });
+    });
 });

@@ -8,7 +8,11 @@
  * "no data to compute from" (the caller maps that to health `no_data`).
  */
 
-const { HEALTH_ON_TRACK_SLACK, HEALTH_AT_RISK_SLACK } = require('./constants');
+const {
+    HEALTH_ON_TRACK_SLACK,
+    HEALTH_AT_RISK_SLACK,
+    HEALTH_START_GRACE,
+} = require('./constants');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -131,19 +135,48 @@ function expectedPercent(startDate, targetDate, today) {
     return clamp(((now - start) / (target - start)) * 100);
 }
 
+/** Calendar date (YYYY-MM-DD, UTC) of a date-ish value. */
+function toDay(dateish) {
+    return new Date(toTime(dateish) ?? Date.now()).toISOString().slice(0, 10);
+}
+
+/** True when any unachieved milestone's target date is before `today`. */
+function hasOverdueMilestone(milestones, today) {
+    return (milestones || []).some(
+        (m) =>
+            m.status !== 'achieved' &&
+            m.target_date &&
+            toDay(m.target_date) < toDay(today)
+    );
+}
+
 /**
  * Health verdict comparing actual progress to time elapsed.
+ *  - unfinished after the target date is `off_track`
+ *  - an overdue task or milestone (`opts.overdue`) rules out `on_track`
+ *  - past the start grace, `on_track` needs at least half the expected progress
+ * `opts.closed` (finished or abandoned work) skips the two overdue rules.
  * @returns {'on_track'|'at_risk'|'off_track'|'no_data'}
  */
 function health(percent, startDate, targetDate, today, opts = {}) {
-    if (percent == null || !targetDate) return 'no_data';
+    const overdue = !!opts.overdue && !opts.closed;
+    const unknown = overdue ? 'at_risk' : 'no_data';
+    if (percent == null || !targetDate) return unknown;
     const expected = expectedPercent(startDate, targetDate, today);
-    if (expected == null) return 'no_data';
+    if (expected == null) return unknown;
 
-    const onSlack = opts.onSlack ?? HEALTH_ON_TRACK_SLACK;
+    if (!opts.closed && percent < 100 && toDay(today) > toDay(targetDate)) {
+        return 'off_track';
+    }
+
+    const slack = opts.onSlack ?? HEALTH_ON_TRACK_SLACK;
+    const onSlack =
+        expected <= HEALTH_START_GRACE ? slack : Math.min(slack, expected / 2);
     const atSlack = opts.atSlack ?? HEALTH_AT_RISK_SLACK;
 
-    if (percent >= expected - onSlack) return 'on_track';
+    if (percent >= expected - onSlack) {
+        return overdue ? 'at_risk' : 'on_track';
+    }
     if (percent >= expected - atSlack) return 'at_risk';
     return 'off_track';
 }
@@ -160,5 +193,6 @@ module.exports = {
     taskBucketPercent,
     weightedAverage,
     expectedPercent,
+    hasOverdueMilestone,
     health,
 };
